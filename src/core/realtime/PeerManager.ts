@@ -90,6 +90,27 @@ const OPEN_TIMEOUT_MS = 10_000;
  * re-floods the Ably signaling channel with a fresh offer + candidate batch.
  */
 const MAX_ICE_RESTARTS = 1;
+/**
+ * Each ICE restart waits a random delay up to this long. When one participant
+ * drops off the network, every other client sees its connection to them fail
+ * in the same instant, and the returning client sees all of its connections
+ * fail at once; un-jittered, those restarts put a room's worth of offers on
+ * the signaling channel within the same second. Relay covers the wait.
+ */
+const ICE_RESTART_JITTER_MS = 2_000;
+/**
+ * Candidate bundling. Trickling every ICE candidate as its own signaling
+ * message costs a pair dozens of Ably publishes, and a join into a 7+ person
+ * room blew through Ably's 50 msg/s per-channel cap — the rejected publishes
+ * were handshake messages, so connections timed out into relay. Instead we
+ * hold the offer/answer back while candidates gather (they are written into
+ * the local SDP as they arrive) and send one description carrying all of them:
+ * as soon as gathering completes, once candidates have stopped arriving for
+ * the quiet window, or at the hard cap. Stragglers after that (slow TURN
+ * allocations) still trickle one by one.
+ */
+const ICE_GATHER_QUIET_MS = 150;
+const ICE_GATHER_MAX_MS = 1_000;
 
 type Peer = {
   id: string;
@@ -109,7 +130,20 @@ type Peer = {
   everOpened: boolean;
   /** ICE restarts spent since the last clean open; caps the retry loop. */
   iceRestarts: number;
+  /** True while the local description is held back for candidates to gather. */
+  descriptionPending: boolean;
+  gatherQuietTimer: ReturnType<typeof setTimeout> | null;
+  gatherMaxTimer: ReturnType<typeof setTimeout> | null;
+  /** ICE ufrag of the last local description whose gathering finished. */
+  gatheredUfrag: string | null;
+  /** Pending jittered ICE restart, if one is scheduled. */
+  restartTimer: ReturnType<typeof setTimeout> | null;
 };
+
+/** The ICE username fragment identifies one gathering generation of an SDP. */
+function iceUfrag(sdp: string | undefined): string | null {
+  return sdp?.match(/a=ice-ufrag:(\S+)/)?.[1] ?? null;
+}
 
 /** Best-effort: the local candidate type of the selected ICE pair. */
 async function selectedCandidateType(
@@ -148,6 +182,12 @@ async function selectedCandidateType(
 type PeerManagerOptions = {
   /** How long a data channel may stay unopened before falling back to relay. */
   openTimeoutMs?: number;
+  /** Candidate-free pause that ends gathering early (see ICE_GATHER_QUIET_MS). */
+  gatherQuietMs?: number;
+  /** Longest a local description is held back for candidates to gather. */
+  gatherMaxMs?: number;
+  /** Upper bound of the random delay before an ICE restart; 0 restarts at once. */
+  restartJitterMs?: number;
 };
 
 class PeerManager {
@@ -155,6 +195,9 @@ class PeerManager {
   #peers = new Map<string, Peer>();
   #callbacks: PeerManagerCallbacks;
   #openTimeoutMs: number;
+  #gatherQuietMs: number;
+  #gatherMaxMs: number;
+  #restartJitterMs: number;
 
   constructor(
     selfId: string,
@@ -164,6 +207,9 @@ class PeerManager {
     this.#selfId = selfId;
     this.#callbacks = callbacks;
     this.#openTimeoutMs = options.openTimeoutMs ?? OPEN_TIMEOUT_MS;
+    this.#gatherQuietMs = options.gatherQuietMs ?? ICE_GATHER_QUIET_MS;
+    this.#gatherMaxMs = options.gatherMaxMs ?? ICE_GATHER_MAX_MS;
+    this.#restartJitterMs = options.restartJitterMs ?? ICE_RESTART_JITTER_MS;
   }
 
   /** Idempotent: ensures a connection to `peerId` exists, dialing if we are the lower id. */
@@ -206,11 +252,17 @@ class PeerManager {
           return;
         }
 
+        if (description.type === "offer") {
+          // Accepting an offer supersedes any offer of ours still waiting on
+          // candidates (the polite side rolls it back); never send that one.
+          this.#cancelPendingDescription(peer);
+        }
+
         await connection.setRemoteDescription(description);
 
         if (description.type === "offer") {
           await connection.setLocalDescription();
-          this.#signalLocalDescription(peer);
+          this.#scheduleLocalDescription(peer);
         }
       } else if (candidate) {
         try {
@@ -292,6 +344,8 @@ class PeerManager {
       clearTimeout(peer.openTimer);
     }
 
+    this.#cancelPendingDescription(peer);
+    this.#cancelRestart(peer);
     peer.channel?.close();
     peer.connection?.close();
   }
@@ -330,6 +384,11 @@ class PeerManager {
       createdAt: Date.now(),
       everOpened: false,
       iceRestarts: 0,
+      descriptionPending: false,
+      gatherQuietTimer: null,
+      gatherMaxTimer: null,
+      gatheredUfrag: null,
+      restartTimer: null,
     };
 
     if (!connection) {
@@ -353,7 +412,7 @@ class PeerManager {
       try {
         peer.makingOffer = true;
         await connection.setLocalDescription();
-        this.#signalLocalDescription(peer);
+        this.#scheduleLocalDescription(peer);
       } catch {
         // Same recovery as handleSignal: the open timer covers a dead negotiation.
       } finally {
@@ -362,9 +421,28 @@ class PeerManager {
     };
 
     connection.onicecandidate = ({ candidate }) => {
-      if (candidate) {
-        this.#callbacks.onSignal(peer.id, { candidate: candidate.toJSON() });
+      if (!candidate) {
+        // End of candidates: the local SDP now holds every one of them.
+        peer.gatheredUfrag = iceUfrag(connection.localDescription?.sdp);
+        this.#flushLocalDescription(peer);
+        return;
       }
+
+      if (peer.descriptionPending) {
+        // Already written into the held-back local SDP; it rides along with
+        // the description instead of costing its own signaling message.
+        if (peer.gatherQuietTimer) {
+          clearTimeout(peer.gatherQuietTimer);
+        }
+        peer.gatherQuietTimer = setTimeout(
+          () => this.#flushLocalDescription(peer),
+          this.#gatherQuietMs
+        );
+        return;
+      }
+
+      // A straggler that surfaced after the description went out.
+      this.#callbacks.onSignal(peer.id, { candidate: candidate.toJSON() });
     };
 
     connection.onconnectionstatechange = () => {
@@ -378,7 +456,7 @@ class PeerManager {
 
       if (peer.iceRestarts < MAX_ICE_RESTARTS) {
         peer.iceRestarts += 1;
-        connection.restartIce();
+        this.#scheduleRestart(peer, connection);
       } else {
         this.#abandonConnection(peer);
       }
@@ -401,6 +479,8 @@ class PeerManager {
         peer.openTimer = null;
       }
 
+      // Recovered on its own before the jittered restart fired: skip it.
+      this.#cancelRestart(peer);
       peer.relay = false;
       peer.iceRestarts = 0;
 
@@ -441,13 +521,86 @@ class PeerManager {
     };
   }
 
-  #signalLocalDescription(peer: Peer) {
+  /**
+   * Hold the freshly set local description back until its candidates have
+   * gathered (see ICE_GATHER_QUIET_MS), then signal it once with all of them.
+   */
+  #scheduleLocalDescription(peer: Peer) {
+    const localDescription = peer.connection?.localDescription;
+
+    if (!localDescription) {
+      return;
+    }
+
+    this.#cancelPendingDescription(peer);
+    peer.descriptionPending = true;
+
+    // Same ufrag as a finished gathering (a renegotiation without an ICE
+    // restart): no candidates are coming, so there is nothing to wait for.
+    // iceGatheringState is not a safe test here — after an ICE restart it can
+    // still read "complete" from the previous generation.
+    const ufrag = iceUfrag(localDescription.sdp);
+
+    if (ufrag && ufrag === peer.gatheredUfrag) {
+      this.#flushLocalDescription(peer);
+      return;
+    }
+
+    peer.gatherMaxTimer = setTimeout(
+      () => this.#flushLocalDescription(peer),
+      this.#gatherMaxMs
+    );
+  }
+
+  #scheduleRestart(peer: Peer, connection: RTCPeerConnection) {
+    this.#cancelRestart(peer);
+
+    if (this.#restartJitterMs <= 0) {
+      connection.restartIce();
+      return;
+    }
+
+    peer.restartTimer = setTimeout(() => {
+      peer.restartTimer = null;
+      connection.restartIce();
+    }, Math.random() * this.#restartJitterMs);
+  }
+
+  #cancelRestart(peer: Peer) {
+    if (peer.restartTimer) {
+      clearTimeout(peer.restartTimer);
+      peer.restartTimer = null;
+    }
+  }
+
+  #flushLocalDescription(peer: Peer) {
+    if (!peer.descriptionPending) {
+      return;
+    }
+
+    this.#cancelPendingDescription(peer);
+
+    // Read at send time: by now the SDP includes the gathered candidates.
     const localDescription = peer.connection?.localDescription;
 
     if (localDescription) {
       this.#callbacks.onSignal(peer.id, {
         description: localDescription.toJSON(),
       });
+    }
+  }
+
+  #cancelPendingDescription(peer: Peer) {
+    peer.descriptionPending = false;
+
+    if (peer.gatherQuietTimer) {
+      clearTimeout(peer.gatherQuietTimer);
+      peer.gatherQuietTimer = null;
+    }
+
+    if (peer.gatherMaxTimer) {
+      clearTimeout(peer.gatherMaxTimer);
+      peer.gatherMaxTimer = null;
     }
   }
 
@@ -466,6 +619,8 @@ class PeerManager {
       return;
     }
 
+    this.#cancelPendingDescription(peer);
+    this.#cancelRestart(peer);
     peer.connection = null;
     peer.channel = null;
     connection.onicecandidate = null;

@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import sillyname from "sillyname";
 import { v4 as uuidV4 } from "uuid";
 import { PeerManager, type PeerMessage } from "./PeerManager";
+import { publishWithRetry } from "./publishWithRetry";
 
 const DefaultUser: User = {
   id: uuidV4(),
@@ -97,11 +98,16 @@ export function useRealtimeBackend(
     [roomId]
   );
 
+  // Every pub/sub publish (signals and relayed pool events) goes through here
+  // so an Ably rate-limit rejection is retried instead of dropping the message.
+  const publishMessage = (name: string, data: unknown) =>
+    void publishWithRetry(() => channel.publish(name, data));
+
   const peers = useMemo(
     () =>
       new PeerManager(DefaultUser.id, {
         onSignal: (target, payload) => {
-          channel.publish("RTC_SIGNAL", { target, payload });
+          publishMessage("RTC_SIGNAL", { target, payload });
         },
         onMessage: (from, message) => {
           const event = toPoolEvent(message.name, from, message.data);
@@ -112,7 +118,7 @@ export function useRealtimeBackend(
         },
         onRelay: (_peerId, undelivered, info) => {
           for (const message of undelivered) {
-            channel.publish(message.name, message.data);
+            publishMessage(message.name, message.data);
           }
 
           capture("p2p_relay_fallback", {
@@ -242,7 +248,7 @@ export function useRealtimeBackend(
         };
 
         if (peers.broadcast(message)) {
-          channel.publish(message.name, message.data);
+          publishMessage(message.name, message.data);
         }
         break;
       }
@@ -250,7 +256,7 @@ export function useRealtimeBackend(
         const message = { name: "END_SESSION", data: { ...state, id: roomId } };
 
         if (peers.broadcast(message)) {
-          channel.publish(message.name, message.data);
+          publishMessage(message.name, message.data);
         }
         break;
       }
@@ -261,7 +267,7 @@ export function useRealtimeBackend(
         };
 
         if (peers.broadcast(message)) {
-          channel.publish(message.name, message.data);
+          publishMessage(message.name, message.data);
         }
         break;
       }
@@ -271,7 +277,7 @@ export function useRealtimeBackend(
         if (
           !peers.send(state.target, { name: "MODERATOR_SYNC", data: state })
         ) {
-          channel.publish("MODERATOR_SYNC", state);
+          publishMessage("MODERATOR_SYNC", state);
         }
         break;
       }

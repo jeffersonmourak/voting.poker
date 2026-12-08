@@ -123,6 +123,26 @@ How the mesh forms (`PeerManager.ts`):
   message (`{ target, payload }`); receivers ignore any `RTC_SIGNAL` not
   addressed to them. STUN servers (Google + Cloudflare) provide NAT traversal;
   there is no TURN server.
+- **Candidates are bundled into the description.** A local offer/answer is
+  held back while its ICE candidates gather (the browser writes them into the
+  local SDP as they arrive) and is signaled once, carrying all of them: when
+  gathering completes, after a 150ms candidate-free pause, or at a 1s cap.
+  Only stragglers after that trickle as individual `{ candidate }` signals.
+  Trickling every candidate cost each pair dozens of publishes, and a join
+  into a 7+ person room exceeded Ably's 50 msg/s per-channel limit; the
+  rejected publishes were handshake messages, so pairs timed out into relay.
+  The `RTC_SIGNAL` payload shape is unchanged, so clients that still trickle
+  interoperate.
+- **ICE restarts are jittered.** A `failed` connection restarts ICE after a
+  random delay of up to 2s (relay covers the wait). One participant dropping
+  off the network fails a connection on every client at once; without the
+  jitter all of those restart offers hit the signaling channel in the same
+  second.
+- **Rate-limited publishes are retried.** Every pub/sub publish goes through
+  `publishWithRetry.ts`: an Ably 429 rejection is retried with a jittered
+  exponential backoff (4 retries, starting at 250ms) instead of dropping the
+  signal or relayed pool event. A retried message can overtake a later one,
+  which the idempotent/guarded event handling already tolerates.
 - **Sends queue until the channel opens.** Events addressed to a peer whose
   channel is still connecting are buffered per-peer and flushed on open. This
   is what lets the moderator emit a `ModeratorSync` at the instant a newcomer

@@ -14,7 +14,13 @@ type RelayCall = {
 
 function makeManager(
   selfId: string,
-  { unavailable = false, openTimeoutMs = 5 } = {}
+  {
+    unavailable = false,
+    openTimeoutMs = 5,
+    gatherQuietMs = 5,
+    gatherMaxMs = 40,
+    restartJitterMs = 0,
+  } = {}
 ) {
   const restore = installFakeWebRTC({ unavailable });
   cleanups.push(restore);
@@ -31,7 +37,7 @@ function makeManager(
       onRelay: (peerId, undelivered, info) =>
         relays.push({ peerId, undelivered, info }),
     },
-    { openTimeoutMs }
+    { openTimeoutMs, gatherQuietMs, gatherMaxMs, restartJitterMs }
   );
   cleanups.push(() => manager.destroy());
 
@@ -223,6 +229,209 @@ describe("ICE restart cap", () => {
 
     expect(connection.restartIceCount).toBe(2);
     expect(connection.connectionState).toBe("failed");
+  });
+});
+
+describe("ICE restart jitter", () => {
+  const JITTERED = { openTimeoutMs: 60_000, restartJitterMs: 10 };
+
+  test("the restart waits a random delay while relay covers the gap", async () => {
+    const { manager, relays } = makeManager("aaa", JITTERED);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    connection.simulateFailure();
+
+    expect(relays).toHaveLength(1);
+    expect(connection.restartIceCount).toBe(0);
+
+    await Bun.sleep(25);
+    expect(connection.restartIceCount).toBe(1);
+  });
+
+  test("a channel that reopens first cancels the pending restart", async () => {
+    const { manager } = makeManager("aaa", JITTERED);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    connection.simulateFailure();
+    connection.channels[0].simulateOpen();
+    await Bun.sleep(25);
+
+    expect(connection.restartIceCount).toBe(0);
+  });
+
+  test("disconnect cancels the pending restart", async () => {
+    const { manager } = makeManager("aaa", JITTERED);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    connection.simulateFailure();
+    manager.disconnect("bbb");
+    await Bun.sleep(25);
+
+    expect(connection.restartIceCount).toBe(0);
+  });
+});
+
+describe("candidate bundling", () => {
+  const LONG = { openTimeoutMs: 60_000 };
+  const sdpOf = (signal: { payload: unknown }) =>
+    (signal.payload as { description: { sdp: string } }).description.sdp;
+
+  test("holds the offer until gathering completes, candidates inside the SDP", async () => {
+    const { manager, signals } = makeManager("aaa", LONG);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    await connection.simulateNegotiationNeeded();
+    connection.simulateCandidate("candidate:host");
+    connection.simulateCandidate("candidate:srflx");
+    expect(signals).toHaveLength(0);
+
+    connection.simulateGatheringComplete();
+
+    expect(signals).toHaveLength(1);
+    expect(signals[0].target).toBe("bbb");
+    expect(sdpOf(signals[0])).toContain("candidate:host");
+    expect(sdpOf(signals[0])).toContain("candidate:srflx");
+  });
+
+  test("a quiet spell after the last candidate sends the description", async () => {
+    const { manager, signals } = makeManager("aaa", {
+      ...LONG,
+      gatherQuietMs: 5,
+      gatherMaxMs: 60_000,
+    });
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    await connection.simulateNegotiationNeeded();
+    await Bun.sleep(15);
+    // Quiet only counts once a candidate has arrived.
+    expect(signals).toHaveLength(0);
+
+    connection.simulateCandidate("candidate:host");
+    await Bun.sleep(15);
+
+    expect(signals).toHaveLength(1);
+    expect(sdpOf(signals[0])).toContain("candidate:host");
+  });
+
+  test("the hard cap sends the description even with no candidates", async () => {
+    const { manager, signals } = makeManager("aaa", {
+      ...LONG,
+      gatherMaxMs: 5,
+    });
+    manager.connect("bbb");
+
+    await lastConnection().simulateNegotiationNeeded();
+    await Bun.sleep(15);
+
+    expect(signals).toHaveLength(1);
+  });
+
+  test("stragglers after the description still trickle individually", async () => {
+    const { manager, signals } = makeManager("aaa", LONG);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    await connection.simulateNegotiationNeeded();
+    connection.simulateCandidate("candidate:host");
+    await Bun.sleep(15);
+    expect(signals).toHaveLength(1);
+
+    connection.simulateCandidate("candidate:relay");
+
+    expect(signals).toHaveLength(2);
+    expect(signals[1].payload).toEqual({
+      candidate: { candidate: "candidate:relay" },
+    });
+  });
+
+  test("the answer is bundled the same way", async () => {
+    const { manager, signals } = makeManager("zzz", LONG);
+
+    await manager.handleSignal("aaa", {
+      description: { type: "offer", sdp: "remote" },
+    });
+    const connection = lastConnection();
+    connection.simulateCandidate("candidate:host");
+    expect(signals).toHaveLength(0);
+
+    connection.simulateGatheringComplete();
+
+    expect(signals).toHaveLength(1);
+    const { description } = signals[0].payload as {
+      description: { type: string; sdp: string };
+    };
+    expect(description.type).toBe("answer");
+    expect(description.sdp).toContain("candidate:host");
+  });
+
+  test("an accepted remote offer supersedes our held-back offer", async () => {
+    // "zzz" is polite towards "aaa": on collision it drops its own offer.
+    const { manager, signals } = makeManager("zzz", LONG);
+    manager.connect("aaa");
+    const connection = lastConnection();
+
+    await connection.simulateNegotiationNeeded();
+    await manager.handleSignal("aaa", {
+      description: { type: "offer", sdp: "remote" },
+    });
+    connection.simulateGatheringComplete();
+
+    expect(signals).toHaveLength(1);
+    expect(
+      (signals[0].payload as { description: { type: string } }).description
+        .type
+    ).toBe("answer");
+  });
+
+  test("an ICE restart gathers again instead of reusing the old generation", async () => {
+    const { manager, signals } = makeManager("aaa", LONG);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    await connection.simulateNegotiationNeeded();
+    connection.simulateGatheringComplete();
+    expect(signals).toHaveLength(1);
+
+    connection.simulateFailure();
+    await connection.simulateNegotiationNeeded();
+    connection.simulateCandidate("candidate:restarted");
+    expect(signals).toHaveLength(1);
+
+    connection.simulateGatheringComplete();
+
+    expect(signals).toHaveLength(2);
+    expect(sdpOf(signals[1])).toContain("candidate:restarted");
+  });
+
+  test("renegotiating without new candidates sends straight away", async () => {
+    const { manager, signals } = makeManager("aaa", LONG);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    await connection.simulateNegotiationNeeded();
+    connection.simulateGatheringComplete();
+    await connection.simulateNegotiationNeeded();
+
+    expect(signals).toHaveLength(2);
+  });
+
+  test("disconnect drops a held-back description", async () => {
+    const { manager, signals } = makeManager("aaa", {
+      ...LONG,
+      gatherMaxMs: 5,
+    });
+    manager.connect("bbb");
+
+    await lastConnection().simulateNegotiationNeeded();
+    manager.disconnect("bbb");
+    await Bun.sleep(15);
+
+    expect(signals).toHaveLength(0);
   });
 });
 
