@@ -133,6 +133,16 @@ How the mesh forms (`PeerManager.ts`):
   rejected publishes were handshake messages, so pairs timed out into relay.
   The `RTC_SIGNAL` payload shape is unchanged, so clients that still trickle
   interoperate.
+- **ICE restarts are jittered.** A `failed` connection restarts ICE after a
+  random delay of up to 2s (relay covers the wait). One participant dropping
+  off the network fails a connection on every client at once; without the
+  jitter all of those restart offers hit the signaling channel in the same
+  second.
+- **Rate-limited publishes are retried.** Every pub/sub publish goes through
+  `publishWithRetry.ts`: an Ably 429 rejection is retried with a jittered
+  exponential backoff (4 retries, starting at 250ms) instead of dropping the
+  signal or relayed pool event. A retried message can overtake a later one,
+  which the idempotent/guarded event handling already tolerates.
 - **Sends queue until the channel opens.** Events addressed to a peer whose
   channel is still connecting are buffered per-peer and flushed on open. This
   is what lets the moderator emit a `ModeratorSync` at the instant a newcomer

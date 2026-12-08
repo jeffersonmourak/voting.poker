@@ -91,6 +91,14 @@ const OPEN_TIMEOUT_MS = 10_000;
  */
 const MAX_ICE_RESTARTS = 1;
 /**
+ * Each ICE restart waits a random delay up to this long. When one participant
+ * drops off the network, every other client sees its connection to them fail
+ * in the same instant, and the returning client sees all of its connections
+ * fail at once; un-jittered, those restarts put a room's worth of offers on
+ * the signaling channel within the same second. Relay covers the wait.
+ */
+const ICE_RESTART_JITTER_MS = 2_000;
+/**
  * Candidate bundling. Trickling every ICE candidate as its own signaling
  * message costs a pair dozens of Ably publishes, and a join into a 7+ person
  * room blew through Ably's 50 msg/s per-channel cap — the rejected publishes
@@ -128,6 +136,8 @@ type Peer = {
   gatherMaxTimer: ReturnType<typeof setTimeout> | null;
   /** ICE ufrag of the last local description whose gathering finished. */
   gatheredUfrag: string | null;
+  /** Pending jittered ICE restart, if one is scheduled. */
+  restartTimer: ReturnType<typeof setTimeout> | null;
 };
 
 /** The ICE username fragment identifies one gathering generation of an SDP. */
@@ -176,6 +186,8 @@ type PeerManagerOptions = {
   gatherQuietMs?: number;
   /** Longest a local description is held back for candidates to gather. */
   gatherMaxMs?: number;
+  /** Upper bound of the random delay before an ICE restart; 0 restarts at once. */
+  restartJitterMs?: number;
 };
 
 class PeerManager {
@@ -185,6 +197,7 @@ class PeerManager {
   #openTimeoutMs: number;
   #gatherQuietMs: number;
   #gatherMaxMs: number;
+  #restartJitterMs: number;
 
   constructor(
     selfId: string,
@@ -196,6 +209,7 @@ class PeerManager {
     this.#openTimeoutMs = options.openTimeoutMs ?? OPEN_TIMEOUT_MS;
     this.#gatherQuietMs = options.gatherQuietMs ?? ICE_GATHER_QUIET_MS;
     this.#gatherMaxMs = options.gatherMaxMs ?? ICE_GATHER_MAX_MS;
+    this.#restartJitterMs = options.restartJitterMs ?? ICE_RESTART_JITTER_MS;
   }
 
   /** Idempotent: ensures a connection to `peerId` exists, dialing if we are the lower id. */
@@ -331,6 +345,7 @@ class PeerManager {
     }
 
     this.#cancelPendingDescription(peer);
+    this.#cancelRestart(peer);
     peer.channel?.close();
     peer.connection?.close();
   }
@@ -373,6 +388,7 @@ class PeerManager {
       gatherQuietTimer: null,
       gatherMaxTimer: null,
       gatheredUfrag: null,
+      restartTimer: null,
     };
 
     if (!connection) {
@@ -440,7 +456,7 @@ class PeerManager {
 
       if (peer.iceRestarts < MAX_ICE_RESTARTS) {
         peer.iceRestarts += 1;
-        connection.restartIce();
+        this.#scheduleRestart(peer, connection);
       } else {
         this.#abandonConnection(peer);
       }
@@ -463,6 +479,8 @@ class PeerManager {
         peer.openTimer = null;
       }
 
+      // Recovered on its own before the jittered restart fired: skip it.
+      this.#cancelRestart(peer);
       peer.relay = false;
       peer.iceRestarts = 0;
 
@@ -534,6 +552,27 @@ class PeerManager {
     );
   }
 
+  #scheduleRestart(peer: Peer, connection: RTCPeerConnection) {
+    this.#cancelRestart(peer);
+
+    if (this.#restartJitterMs <= 0) {
+      connection.restartIce();
+      return;
+    }
+
+    peer.restartTimer = setTimeout(() => {
+      peer.restartTimer = null;
+      connection.restartIce();
+    }, Math.random() * this.#restartJitterMs);
+  }
+
+  #cancelRestart(peer: Peer) {
+    if (peer.restartTimer) {
+      clearTimeout(peer.restartTimer);
+      peer.restartTimer = null;
+    }
+  }
+
   #flushLocalDescription(peer: Peer) {
     if (!peer.descriptionPending) {
       return;
@@ -581,6 +620,7 @@ class PeerManager {
     }
 
     this.#cancelPendingDescription(peer);
+    this.#cancelRestart(peer);
     peer.connection = null;
     peer.channel = null;
     connection.onicecandidate = null;

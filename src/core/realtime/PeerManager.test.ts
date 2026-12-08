@@ -19,6 +19,7 @@ function makeManager(
     openTimeoutMs = 5,
     gatherQuietMs = 5,
     gatherMaxMs = 40,
+    restartJitterMs = 0,
   } = {}
 ) {
   const restore = installFakeWebRTC({ unavailable });
@@ -36,7 +37,7 @@ function makeManager(
       onRelay: (peerId, undelivered, info) =>
         relays.push({ peerId, undelivered, info }),
     },
-    { openTimeoutMs, gatherQuietMs, gatherMaxMs }
+    { openTimeoutMs, gatherQuietMs, gatherMaxMs, restartJitterMs }
   );
   cleanups.push(() => manager.destroy());
 
@@ -228,6 +229,48 @@ describe("ICE restart cap", () => {
 
     expect(connection.restartIceCount).toBe(2);
     expect(connection.connectionState).toBe("failed");
+  });
+});
+
+describe("ICE restart jitter", () => {
+  const JITTERED = { openTimeoutMs: 60_000, restartJitterMs: 10 };
+
+  test("the restart waits a random delay while relay covers the gap", async () => {
+    const { manager, relays } = makeManager("aaa", JITTERED);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    connection.simulateFailure();
+
+    expect(relays).toHaveLength(1);
+    expect(connection.restartIceCount).toBe(0);
+
+    await Bun.sleep(25);
+    expect(connection.restartIceCount).toBe(1);
+  });
+
+  test("a channel that reopens first cancels the pending restart", async () => {
+    const { manager } = makeManager("aaa", JITTERED);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    connection.simulateFailure();
+    connection.channels[0].simulateOpen();
+    await Bun.sleep(25);
+
+    expect(connection.restartIceCount).toBe(0);
+  });
+
+  test("disconnect cancels the pending restart", async () => {
+    const { manager } = makeManager("aaa", JITTERED);
+    manager.connect("bbb");
+    const connection = lastConnection();
+
+    connection.simulateFailure();
+    manager.disconnect("bbb");
+    await Bun.sleep(25);
+
+    expect(connection.restartIceCount).toBe(0);
   });
 });
 
