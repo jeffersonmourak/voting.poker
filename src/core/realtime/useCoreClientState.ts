@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { attachNerdPoking } from "./nerdPoking";
 import { useRealtimeBackend } from "./useRealtimeBackend";
 import {
@@ -15,9 +15,10 @@ import {
   type REMOVE_USER_ACTION_KEY_Type,
   type UPDATE_USER_ACTION_KEY_Type,
 } from "@/core/machine/actions";
+import { VotingStates } from "@/core/machine/states";
 
 export function useCoreClientState(roomId: string) {
-  const { publish, user, connections } = useRealtimeBackend(
+  const { publish, user, connections, reportRound } = useRealtimeBackend(
     roomId,
     handlePresence,
     handlePoolEvent
@@ -39,9 +40,26 @@ export function useCoreClientState(roomId: string) {
 
   const [state, setState] = useState(client.state);
 
-  const handleSubscription = useCallback((clientState: CoreClientState) => {
-    setState(clientState);
-  }, []);
+  const previousPhase = useRef(client.state.state);
+
+  const handleSubscription = useCallback(
+    (clientState: CoreClientState) => {
+      const previous = previousPhase.current;
+      previousPhase.current = clientState.state;
+
+      // A round this client took part in just ended (a late joiner synced
+      // straight from Idle into the result did not): report its transport use.
+      if (
+        clientState.state === VotingStates.PoolResult &&
+        (previous === VotingStates.Pool || previous === VotingStates.PoolVote)
+      ) {
+        reportRound();
+      }
+
+      setState(clientState);
+    },
+    [reportRound]
+  );
 
   useEffect(() => {
     const subscription = client.subscribe(handleSubscription);
