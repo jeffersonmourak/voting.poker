@@ -71,6 +71,33 @@ describe("publishWithRetry", () => {
     expect(calls()).toBe(3);
   });
 
+  test("reports a rate-limited publish once, when it settles", async () => {
+    const reports: { rejections: number; delivered: boolean }[] = [];
+    const onRateLimited = (info: { rejections: number; delivered: boolean }) =>
+      reports.push(info);
+
+    const clean = harness([]);
+    await publishWithRetry(clean.publish, { ...clean.options, onRateLimited });
+    expect(reports).toEqual([]);
+
+    const recovered = harness([rateLimit(), rateLimit()]);
+    await publishWithRetry(recovered.publish, {
+      ...recovered.options,
+      onRateLimited,
+    });
+    expect(reports).toEqual([{ rejections: 2, delivered: true }]);
+
+    const dropped = harness([rateLimit(), rateLimit()]);
+    await expect(
+      publishWithRetry(dropped.publish, {
+        ...dropped.options,
+        maxRetries: 1,
+        onRateLimited,
+      })
+    ).rejects.toThrow();
+    expect(reports[1]).toEqual({ rejections: 2, delivered: false });
+  });
+
   test("other failures are not retried", async () => {
     const error = new Error("channel failed");
     const { publish, options, delays, calls } = harness([error]);
