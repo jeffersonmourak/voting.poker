@@ -21,6 +21,7 @@ import sillyname from "sillyname";
 import { v4 as uuidV4 } from "uuid";
 import { PeerManager, type PeerMessage } from "./PeerManager";
 import { publishWithRetry } from "./publishWithRetry";
+import { TransportStats } from "./transportStats";
 
 const DefaultUser: User = {
   id: uuidV4(),
@@ -101,7 +102,18 @@ export function useRealtimeBackend(
   // Every pub/sub publish (signals and relayed pool events) goes through here
   // so an Ably rate-limit rejection is retried instead of dropping the message.
   const publishMessage = (name: string, data: unknown) =>
-    void publishWithRetry(() => channel.publish(name, data));
+    void publishWithRetry(() => channel.publish(name, data), {
+      onRateLimited: ({ rejections, delivered }) => {
+        capture("ably_publish_rate_limited", {
+          room_id: roomId,
+          message_name: name,
+          rejections,
+          delivered,
+        });
+      },
+    });
+
+  const stats = useMemo(() => new TransportStats(), [channel]);
 
   const peers = useMemo(
     () =>
@@ -113,25 +125,28 @@ export function useRealtimeBackend(
           const event = toPoolEvent(message.name, from, message.data);
 
           if (event) {
+            stats.recordReceived("p2p");
             poolEventCallback(event);
           }
         },
-        onRelay: (_peerId, undelivered, info) => {
+        onRelay: (peerId, undelivered, info) => {
           for (const message of undelivered) {
             publishMessage(message.name, message.data);
           }
 
           capture("p2p_relay_fallback", {
             room_id: roomId,
+            peer_id: peerId,
             reason: info.reason,
             time_since_connect_ms: info.timeSinceConnectMs,
             peer_count: info.peerCount,
             undelivered_count: undelivered.length,
           });
         },
-        onChannelOpen: (_peerId, info) => {
+        onChannelOpen: (peerId, info) => {
           capture("p2p_channel_opened", {
             room_id: roomId,
+            peer_id: peerId,
             time_to_open_ms: info.timeToOpenMs,
             reconnect: info.reconnect,
             peer_count: info.peerCount,
@@ -205,6 +220,10 @@ export function useRealtimeBackend(
       const event = toPoolEvent(name, clientId, data);
 
       if (event) {
+        // Our own relayed events can echo back; only count other senders.
+        if (clientId !== DefaultUser.id) {
+          stats.recordReceived("relay");
+        }
         poolEventCallback(event);
       }
     });
@@ -227,6 +246,16 @@ export function useRealtimeBackend(
     };
   }, []);
 
+  // Data channels first; Ably only if some peer cannot be reached directly.
+  const broadcast = (message: PeerMessage) => {
+    const relayed = peers.broadcast(message);
+
+    if (relayed) {
+      publishMessage(message.name, message.data);
+    }
+    stats.recordSent(relayed);
+  };
+
   const publish = (state: Events) => {
     switch (state.type) {
       case VotingEvents.RegisterUser:
@@ -247,17 +276,13 @@ export function useRealtimeBackend(
           data: { ...state, id: roomId },
         };
 
-        if (peers.broadcast(message)) {
-          publishMessage(message.name, message.data);
-        }
+        broadcast(message);
         break;
       }
       case VotingEvents.EndPool: {
         const message = { name: "END_SESSION", data: { ...state, id: roomId } };
 
-        if (peers.broadcast(message)) {
-          publishMessage(message.name, message.data);
-        }
+        broadcast(message);
         break;
       }
       case VotingEvents.Vote: {
@@ -266,19 +291,21 @@ export function useRealtimeBackend(
           data: { userId: DefaultUser.id, ...state },
         };
 
-        if (peers.broadcast(message)) {
-          publishMessage(message.name, message.data);
-        }
+        broadcast(message);
         break;
       }
       case VotingEvents.ModeratorSync: {
         // Targeted at one newcomer: goes straight down that peer's channel
         // (queued until it opens), with Ably as the fallback.
-        if (
-          !peers.send(state.target, { name: "MODERATOR_SYNC", data: state })
-        ) {
+        const relayed = !peers.send(state.target, {
+          name: "MODERATOR_SYNC",
+          data: state,
+        });
+
+        if (relayed) {
           publishMessage("MODERATOR_SYNC", state);
         }
+        stats.recordSent(relayed);
         break;
       }
       default:
@@ -288,9 +315,19 @@ export function useRealtimeBackend(
 
   const connections = useCallback(() => peers.snapshot(), [peers]);
 
+  // Called when a round ends on this client: how the room's traffic actually
+  // travelled during it, as opposed to how connection attempts went.
+  const reportRound = useCallback(() => {
+    capture("transport_round_summary", {
+      room_id: roomId,
+      ...stats.roundSummary(peers.snapshot()),
+    });
+  }, [peers, stats, roomId]);
+
   return {
     user: DefaultUser,
     publish,
     connections,
+    reportRound,
   };
 }

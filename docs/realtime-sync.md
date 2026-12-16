@@ -167,8 +167,20 @@ Transport health is reported through the consent-gated analytics wrapper
 (`capture` in `src/features/analytics/analytics.ts`): `p2p_channel_opened`
 (`time_to_open_ms`, `reconnect`, `candidate_type`, `peer_count`) and
 `p2p_relay_fallback` (`reason: timeout | connection_failed | channel_closed |
-webrtc_unavailable`, `time_since_connect_ms`, `undelivered_count`). These are
-the numbers to watch when deciding whether a TURN server is worth adding.
+webrtc_unavailable`, `time_since_connect_ms`, `undelivered_count`). Both carry
+`peer_id` (the remote tab's random id), so one pair's attempts can be followed
+from fallback to a later open. These are the numbers to watch when deciding
+whether a TURN server is worth adding.
+
+Those two describe connection *attempts*. Actual usage is reported once per
+round by each client as `transport_round_summary`, fired when its machine
+moves from `Pool`/`PoolVote` to `PoolResult`: how many peers it has on each
+transport (`peers_p2p`, `peers_relay`, `peers_connecting`) and how many pool
+events it moved since its previous summary (`messages_sent`,
+`messages_sent_relayed`, `messages_received_p2p`, `messages_received_relay`;
+see `transportStats.ts`). Finally, `ably_publish_rate_limited`
+(`message_name`, `rejections`, `delivered`) fires once for every publish that
+Ably rate-limited, after its retries settle.
 
 For ad-hoc inspection, every room tab exposes `window.nerdPoking`
 (`src/core/realtime/nerdPoking.ts`) — a read-only, getter-backed view of the

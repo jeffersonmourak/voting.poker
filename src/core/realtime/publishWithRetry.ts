@@ -20,6 +20,11 @@ type RetryOptions = {
   /** First backoff step; doubles on every further attempt. */
   baseDelayMs?: number;
   maxRetries?: number;
+  /**
+   * Called once when the publish settles, but only if it was rate-limited at
+   * least once. `delivered` is false when it was given up on. Telemetry hook.
+   */
+  onRateLimited?: (info: { rejections: number; delivered: boolean }) => void;
   /** Injectable for tests. */
   random?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -49,14 +54,30 @@ export async function publishWithRetry(
     maxRetries = MAX_RETRIES,
     random = Math.random,
     sleep = defaultSleep,
+    onRateLimited,
   }: RetryOptions = {}
 ): Promise<void> {
+  let rejections = 0;
+
   for (let attempt = 0; ; attempt += 1) {
     try {
       await publish();
+
+      if (rejections > 0) {
+        onRateLimited?.({ rejections, delivered: true });
+      }
       return;
     } catch (error) {
-      if (!isRateLimited(error) || attempt >= maxRetries) {
+      const rateLimited = isRateLimited(error);
+
+      if (rateLimited) {
+        rejections += 1;
+      }
+
+      if (!rateLimited || attempt >= maxRetries) {
+        if (rejections > 0) {
+          onRateLimited?.({ rejections, delivered: false });
+        }
         throw error;
       }
 

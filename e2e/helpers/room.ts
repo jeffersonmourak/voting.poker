@@ -51,6 +51,20 @@ export function telemetryEvents(page: Page): string[] {
   return telemetryByPage.get(page) ?? [];
 }
 
+/** Properties of every captured `event`, oldest first. */
+export function telemetryProperties(
+  page: Page,
+  event: string
+): Record<string, unknown>[] {
+  // Each line is the dev proxy's console call: [label, [event, properties]].
+  return telemetryEvents(page)
+    .map((line) => JSON.parse(line) as [string, unknown[]])
+    .filter(
+      ([label, args]) => label.includes("(capture)") && args?.[0] === event
+    )
+    .map(([, args]) => args[1] as Record<string, unknown>);
+}
+
 export async function openTab(
   browser: Browser,
   roomPath: string,
