@@ -473,7 +473,19 @@ class PeerManager {
   #attachChannel(peer: Peer, channel: RTCDataChannel) {
     peer.channel = channel;
 
+    // Channel events are asynchronous, so they can arrive for a channel that no
+    // longer speaks for this peer id: the peer was torn down and re-created
+    // (leave + rejoin, StrictMode's destroy + reconnect), or a newer channel
+    // replaced this one. Acting on those reported a relay fallback, and
+    // republished the dead peer's queue, on behalf of a healthy replacement.
+    const isCurrent = () =>
+      this.#peers.get(peer.id) === peer && peer.channel === channel;
+
     channel.onopen = () => {
+      if (!isCurrent()) {
+        return;
+      }
+
       if (peer.openTimer) {
         clearTimeout(peer.openTimer);
         peer.openTimer = null;
@@ -515,7 +527,7 @@ class PeerManager {
     };
 
     channel.onclose = () => {
-      if (this.#peers.has(peer.id)) {
+      if (isCurrent()) {
         this.#fallBackToRelay(peer, "channel_closed");
       }
     };
