@@ -107,6 +107,7 @@ the user who triggered it) in addition to its payload.
 | `event:user:update` | `UpdateUser` | `{ id, payload: Partial<User> }` | Presence `update` (profile edit) |
 | `event:user:remove` | `RemoveUser` | `{ user: User }` | Presence `leave` |
 | `event:user:moderatorSync` | `ModeratorSync` | `{ state, votes, target }` | A moderator catching up a newcomer |
+| `event:user:moderatorSyncAck` | `ModeratorSyncAck` | `{ target }` | A newcomer confirming it received the sync. Handled by `CoreClient`, never sent to the machine |
 
 The `createdBy` field is what the moderator guard uses to decide whether the
 sender is allowed to perform a moderator-only transition.

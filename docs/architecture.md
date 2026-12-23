@@ -81,7 +81,7 @@ after the room id and splits responsibilities across the two:
   `RegisterUser`/`UpdateUser`/`RemoveUser` machine actions, and each
   register-type event also dials a WebRTC connection to that peer.
 - **WebRTC data channels** → voting events. Named messages
-  (`START_SESSION`, `END_SESSION`, `VOTE`, `MODERATOR_SYNC`) travel directly
+  (`START_SESSION`, `END_SESSION`, `VOTE`, `MODERATOR_SYNC`, `MODERATOR_SYNC_ACK`) travel directly
   between browsers, one reliable/ordered channel per peer pair.
 - **Ably pub/sub** → the supporting cast: targeted `RTC_SIGNAL` messages carry
   SDP offers/answers and ICE candidates, and the old named messages remain as a

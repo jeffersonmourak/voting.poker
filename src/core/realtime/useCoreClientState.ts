@@ -68,6 +68,7 @@ export function useCoreClientState(roomId: string) {
     return () => {
       detachNerdPoking();
       subscription.unsubscribe();
+      client.dispose();
     };
   }, [client, handleSubscription, connections, user.id]);
 

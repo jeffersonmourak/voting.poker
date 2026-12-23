@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type AnyIdleResultState, type AnyPoolState, CoreClient } from "./CoreClient";
-import { VotingEvents } from "./machine/events";
+import { type Events, VotingEvents } from "./machine/events";
 import type { User } from "./machine/context";
 import { VotingStates } from "./machine/states";
 import { makeUser } from "./testFixtures";
@@ -8,8 +8,9 @@ import { makeUser } from "./testFixtures";
 /**
  * An in-memory room: N CoreClients wired the way the real transport wires
  * them. Outgoing events (tapUserEvents) are delivered to every other client's
- * backendCallback — except ModeratorSync, which is delivered only to its
- * target, mirroring the transport-level filtering in useRealtimeBackend.
+ * backendCallback — except ModeratorSync and its acknowledgement, which are
+ * delivered only to their target, mirroring the transport-level filtering in
+ * useRealtimeBackend.
  * Roster changes mirror Ably presence: a joiner first registers everyone
  * already present (the `present` events), then everyone registers the joiner
  * (their `enter` event).
@@ -19,18 +20,25 @@ class Room {
   users = new Map<string, User>();
   /** Deliver every pool event this many times (2 ≈ relay echo duplication). */
   deliveries = 1;
+  /** Return true to lose an event in transit instead of delivering it. */
+  lose: (event: Events) => boolean = () => false;
 
   join(user: User): CoreClient {
-    const client = new CoreClient("room", user);
+    const client = new CoreClient("room", user, { syncRetryBaseMs: 5 });
 
     client.tapUserEvents = (event) => {
+      if (this.lose(event)) {
+        return;
+      }
+
       for (let round = 0; round < this.deliveries; round++) {
         for (const [id, peer] of this.clients) {
           if (id === user.id) {
             continue;
           }
           if (
-            event.type === VotingEvents.ModeratorSync &&
+            (event.type === VotingEvents.ModeratorSync ||
+              event.type === VotingEvents.ModeratorSyncAck) &&
             event.target !== id
           ) {
             continue;
@@ -117,6 +125,29 @@ describe("multi-client convergence", () => {
 
     // ...and the newcomer participates in the same round.
     vote(carol, "13");
+    room.expectConverged();
+  });
+
+  test("a late joiner whose first sync is lost catches up on the re-send", async () => {
+    const room = new Room();
+    const mod = room.join(makeUser("mod", { moderator: true }));
+    start(mod);
+    vote(mod, "5");
+
+    let lost = 0;
+    room.lose = (event) =>
+      event.type === VotingEvents.ModeratorSync && lost++ === 0;
+
+    const late = room.join(makeUser("late"));
+    expect(late.state.state).toBe(VotingStates.Idle);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(lost).toBe(2);
+    expect(late.state.state).toBe(VotingStates.Pool);
+    expect(late.state.votes).toEqual({ mod: "5" });
+
+    vote(late, "8");
     room.expectConverged();
   });
 

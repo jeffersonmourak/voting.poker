@@ -6,6 +6,7 @@ export const POOL_MESSAGE_NAMES = [
   "END_SESSION",
   "VOTE",
   "MODERATOR_SYNC",
+  "MODERATOR_SYNC_ACK",
 ] as const;
 
 export type WireCounts = Record<string, number>;
