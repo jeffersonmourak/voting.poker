@@ -7,8 +7,13 @@ import { makeUser } from "./testFixtures";
 const MOD = makeUser("mod", { moderator: true });
 const ALICE = makeUser("alice");
 
-function makeClient(self = MOD) {
-  const client = new CoreClient("room", self);
+const RETRY_MS = 5;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const syncsIn = (events: Events[]) =>
+  events.filter((e) => e.type === VotingEvents.ModeratorSync);
+
+function makeClient(self = MOD, options = {}) {
+  const client = new CoreClient("room", self, options);
   const tapped: Events[] = [];
   client.tapUserEvents = (event) => tapped.push(event);
   client.register(self);
@@ -150,6 +155,126 @@ describe("CoreClient.register and moderator sync", () => {
     expect(
       tapped.filter((e) => e.type === VotingEvents.ModeratorSync)
     ).toHaveLength(0);
+  });
+});
+
+describe("CoreClient acknowledged moderator sync", () => {
+  const ackFrom = (id: string, target = MOD.id): Events => ({
+    type: VotingEvents.ModeratorSyncAck,
+    createdBy: id,
+    target,
+  });
+
+  test("re-sends an unacknowledged sync, up to the attempt cap", async () => {
+    const { client, tapped } = makeClient(MOD, {
+      syncRetryBaseMs: RETRY_MS,
+      syncMaxAttempts: 3,
+    });
+
+    client.register(ALICE);
+    expect(syncsIn(tapped)).toHaveLength(1);
+
+    // Re-sends land at 5ms and 15ms; nothing follows the third send.
+    await sleep(80);
+    expect(syncsIn(tapped)).toHaveLength(3);
+  });
+
+  test("an acknowledgement stops the re-sends", async () => {
+    const { client, tapped } = makeClient(MOD, { syncRetryBaseMs: RETRY_MS });
+
+    client.register(ALICE);
+    client.backendCallback(ackFrom(ALICE.id));
+
+    await sleep(40);
+    expect(syncsIn(tapped)).toHaveLength(1);
+  });
+
+  test("an acknowledgement meant for someone else settles nothing", async () => {
+    const { client, tapped } = makeClient(MOD, {
+      syncRetryBaseMs: RETRY_MS,
+      syncMaxAttempts: 2,
+    });
+
+    client.register(ALICE);
+    client.backendCallback(ackFrom(ALICE.id, "someone-else"));
+
+    await sleep(40);
+    expect(syncsIn(tapped)).toHaveLength(2);
+  });
+
+  test("a re-send carries the state at the time it is sent", async () => {
+    const { client, tapped } = makeClient(MOD, {
+      syncRetryBaseMs: RETRY_MS,
+      syncMaxAttempts: 2,
+    });
+
+    client.register(ALICE);
+    startPool(client);
+    (client.state as AnyPoolState).vote("5");
+
+    await sleep(40);
+    expect(syncsIn(tapped).map((e) => "state" in e && e.state)).toEqual([
+      VotingStates.Idle,
+      VotingStates.PoolVote,
+    ]);
+    expect(syncsIn(tapped)[1]).toMatchObject({ votes: { [MOD.id]: "5" } });
+  });
+
+  test("a newcomer who leaves is no longer re-sent to", async () => {
+    const { client, tapped } = makeClient(MOD, { syncRetryBaseMs: RETRY_MS });
+
+    client.register(ALICE);
+    client.remove(ALICE);
+
+    await sleep(40);
+    expect(syncsIn(tapped)).toHaveLength(1);
+  });
+
+  test("dispose stops the re-sends", async () => {
+    const { client, tapped } = makeClient(MOD, { syncRetryBaseMs: RETRY_MS });
+
+    client.register(ALICE);
+    client.dispose();
+
+    await sleep(40);
+    expect(syncsIn(tapped)).toHaveLength(1);
+  });
+
+  test("the newcomer acknowledges every sync it receives, repeats included", () => {
+    const { client, tapped } = makeClient(ALICE);
+    client.register(MOD);
+
+    const sync: Events = {
+      type: VotingEvents.ModeratorSync,
+      createdBy: MOD.id,
+      target: ALICE.id,
+      state: VotingStates.Pool,
+      votes: {},
+    };
+    client.backendCallback(sync);
+    client.backendCallback(sync);
+
+    expect<Events[]>(
+      tapped.filter((e) => e.type === VotingEvents.ModeratorSyncAck)
+    ).toEqual([
+      ackFrom(ALICE.id, MOD.id),
+      ackFrom(ALICE.id, MOD.id),
+    ]);
+  });
+
+  test("a sync from an unknown sender is neither applied nor acknowledged", () => {
+    const { client, tapped } = makeClient(ALICE);
+
+    client.backendCallback({
+      type: VotingEvents.ModeratorSync,
+      createdBy: MOD.id,
+      target: ALICE.id,
+      state: VotingStates.Pool,
+      votes: {},
+    });
+
+    expect(client.state.state).toBe(VotingStates.Idle);
+    expect(tapped).toHaveLength(0);
   });
 });
 

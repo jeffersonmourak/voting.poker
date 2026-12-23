@@ -81,6 +81,15 @@ function toPoolEvent(
         votes: data.votes,
         target: data.target,
       };
+    case "MODERATOR_SYNC_ACK":
+      if (data.target !== DefaultUser.id) {
+        return null;
+      }
+      return {
+        type: VotingEvents.ModeratorSyncAck,
+        createdBy: clientId,
+        target: data.target,
+      };
     default:
       return null;
   }
@@ -256,6 +265,18 @@ export function useRealtimeBackend(
     stats.recordSent(relayed);
   };
 
+  // For one peer only: straight down its channel (queued until it opens), with
+  // Ably as the fallback. Receivers check `data.target`, which keeps the
+  // fallback safe on the shared channel.
+  const sendTo = (target: string, message: PeerMessage) => {
+    const relayed = !peers.send(target, message);
+
+    if (relayed) {
+      publishMessage(message.name, message.data);
+    }
+    stats.recordSent(relayed);
+  };
+
   const publish = (state: Events) => {
     switch (state.type) {
       case VotingEvents.RegisterUser:
@@ -294,20 +315,12 @@ export function useRealtimeBackend(
         broadcast(message);
         break;
       }
-      case VotingEvents.ModeratorSync: {
-        // Targeted at one newcomer: goes straight down that peer's channel
-        // (queued until it opens), with Ably as the fallback.
-        const relayed = !peers.send(state.target, {
-          name: "MODERATOR_SYNC",
-          data: state,
-        });
-
-        if (relayed) {
-          publishMessage("MODERATOR_SYNC", state);
-        }
-        stats.recordSent(relayed);
+      case VotingEvents.ModeratorSync:
+        sendTo(state.target, { name: "MODERATOR_SYNC", data: state });
         break;
-      }
+      case VotingEvents.ModeratorSyncAck:
+        sendTo(state.target, { name: "MODERATOR_SYNC_ACK", data: state });
+        break;
       default:
         break;
     }

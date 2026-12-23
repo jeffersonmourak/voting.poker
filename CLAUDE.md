@@ -145,7 +145,8 @@ The layers, top to bottom: **UI** (`src/features/*`, `src/app`) → **React glue
    moderator's browser detects each newcomer and sends a **targeted** `ModeratorSync`
    (carrying current `state` + `votes`) that only the newcomer applies. It is queued on
    the newcomer's peer entry until their data channel opens (relayed via Ably if it never
-   does). This is the most non-obvious mechanism in the app — read
+   does). The newcomer answers with a `ModeratorSyncAck`, and the moderator re-sends the
+   sync until it gets one. This is the most non-obvious mechanism in the app — read
    `docs/realtime-sync.md` before touching `CoreClient.register`, the `Idle`
    `ModeratorSync` transitions, the sync guards, or `PeerManager`'s send queue.
 7. **Exactly one moderator.** `registerUserActionAssign` demotes a second self-claimed
@@ -164,9 +165,9 @@ an in-flight `MODERATOR_SYNC` must still deserialize. Treat them as version-lock
 - **`VotingStates`** values (`src/core/machine/states.ts`): `state:idle`,
   `state:pool`, `state:pool:vote`, `state:pool:result`. These travel inside `ModeratorSync`.
 - **`VotingEvents`** values (`events.ts`): `event:pool:start|end|vote`,
-  `event:user:register|update|remove|moderatorSync`.
+  `event:user:register|update|remove|moderatorSync|moderatorSyncAck`.
 - **Message names** (`src/core/realtime/useRealtimeBackend.ts`): `START_SESSION`,
-  `END_SESSION`, `VOTE`, `MODERATOR_SYNC` (same names whether framed as
+  `END_SESSION`, `VOTE`, `MODERATOR_SYNC`, `MODERATOR_SYNC_ACK` (same names whether framed as
   `{ name, data }` JSON on a data channel or as an Ably message on the relay fallback),
   plus the signaling-only Ably message `RTC_SIGNAL` (`{ target, payload }`) and the
   presence `data` payload shape (`User`).

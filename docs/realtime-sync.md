@@ -107,6 +107,7 @@ channel's `onmessage` maps them back via the shared `toPoolEvent` decoder:
 | `EndPool` | `END_SESSION` | broadcast to every peer channel |
 | `Vote` | `VOTE` | broadcast to every peer channel |
 | `ModeratorSync` | `MODERATOR_SYNC` | sent on the target peer's channel only |
+| `ModeratorSyncAck` | `MODERATOR_SYNC_ACK` | sent on the target peer's channel only |
 | `RegisterUser` | `presence.update` | Ably presence |
 | `UpdateUser` | `presence.update` | Ably presence |
 | `RemoveUser` | `presence.leave` | Ably presence |
@@ -236,7 +237,8 @@ backendCallback = (event) => {
   const user = this.state.users.find(u => u.id === event.createdBy);
   if (!user) return;                       // ignore unknown senders
 
-  if (event.type === ModeratorSync) this.#actor.send(event);
+  if (event.type === ModeratorSyncAck) { settle that newcomer's sync; return; }
+  if (event.type === ModeratorSync) { this.#actor.send(event); reply ModeratorSyncAck; }
 
   if (state is Idle or PoolResult) {
     if (event is StartPool) send StartPool;
@@ -301,6 +303,12 @@ private snapshot of the current state.
           carried state Pool/PoolVote → go to Pool   + copy votes
           carried state PoolResult    → go to PoolResult + copy votes
           otherwise                   → stay Idle
+                                              │
+                                              ▼
+        the newcomer replies ModeratorSyncAck { target: moderator.id }
+          · received  → the moderator stops re-sending
+          · not received within the retry delay → the moderator sends a
+            fresh ModeratorSync (current phase + votes) and waits again
 ```
 
 Key points:
@@ -316,6 +324,23 @@ Key points:
 - **The votes are copied wholesale** via the `moderatorSyncVotesAction`, and the
   phase is selected by the `guard:moderator:start` / `guard:moderator:result`
   guards.
+- **The sync is acknowledged and re-sent until it is.** Nothing else moves a
+  late joiner out of `Idle`, so a lost sync used to leave them on the waiting
+  screen for good — and the transport cannot tell that it lost one (a sync
+  that reaches the newcomer before the moderator is in its roster is dropped
+  by `backendCallback`, and a send made while the data channel is opening has
+  been seen to vanish). `backendCallback` on the newcomer answers every
+  `ModeratorSync` with a targeted `ModeratorSyncAck`; until the moderator
+  receives it, `CoreClient` re-sends at 0.5s, 1.5s, 3.5s, 7.5s, 15.5s and 31.5s
+  after the first send (`SYNC_RETRY_BASE_MS`, `SYNC_MAX_ATTEMPTS` in
+  `src/core/CoreClient.ts`), then gives up. Each re-send is built from the
+  moderator's state at that moment, not a copy of the first. Re-sends stop
+  when the newcomer leaves or the sender is no longer the moderator.
+- **Repeats are harmless.** `ModeratorSync` only has transitions in `Idle`, so
+  a repeat that arrives after the newcomer has caught up is ignored. That is
+  also what makes a mixed-version room safe: a newcomer on a build without the
+  ack never answers and simply receives every re-send, and a moderator on such
+  a build ignores the unknown `MODERATOR_SYNC_ACK` message.
 
 The result: a late joiner is fast-forwarded to exactly what the moderator sees —
 mid-round (with current votes) or on the results screen.

@@ -13,6 +13,7 @@ export enum VotingEvents {
   UpdateUser = 'event:user:update',
   RemoveUser = 'event:user:remove',
   ModeratorSync = 'event:user:moderatorSync',
+  ModeratorSyncAck = 'event:user:moderatorSyncAck',
 }
 
 export type VoteEventPayload = {vote: string};
@@ -25,12 +26,15 @@ export type ModeratorSyncEventPayload = {
   target: string;
 };
 
+export type ModeratorSyncAckEventPayload = {target: string};
+
 export type EventsPayload =
   | VoteEventPayload
   | RegisterUserEventPayload
   | UpdateUserEventPayload
   | RemoveUserEventPayload
-  | ModeratorSyncEventPayload;
+  | ModeratorSyncEventPayload
+  | ModeratorSyncAckEventPayload;
 
 export type VoteEvent = BaseEvent<VotingEvents.Vote, VoteEventPayload>;
 export type EndVoteEvent = BaseEvent<VotingEvents.EndPool>;
@@ -39,6 +43,10 @@ export type RegisterUserEvent = BaseEvent<VotingEvents.RegisterUser, RegisterUse
 export type UpdateUserEvent = BaseEvent<VotingEvents.UpdateUser, UpdateUserEventPayload>;
 export type RemoveUserEvent = BaseEvent<VotingEvents.RemoveUser, RemoveUserEventPayload>;
 export type ModeratorSyncEvent = BaseEvent<VotingEvents.ModeratorSync, ModeratorSyncEventPayload>;
+export type ModeratorSyncAckEvent = BaseEvent<
+  VotingEvents.ModeratorSyncAck,
+  ModeratorSyncAckEventPayload
+>;
 
 export type Events =
   | VoteEvent
@@ -47,4 +55,5 @@ export type Events =
   | RegisterUserEvent
   | RemoveUserEvent
   | UpdateUserEvent
-  | ModeratorSyncEvent;
+  | ModeratorSyncEvent
+  | ModeratorSyncAckEvent;
