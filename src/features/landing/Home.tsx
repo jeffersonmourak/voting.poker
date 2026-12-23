@@ -206,6 +206,14 @@ const ManifestGraphicFigure = styled("figure")(({ theme }) => ({
   maxHeight: 760,
   aspectRatio: "3 / 4",
 
+  // A definite height, so the 3:4 width is known while the card is being
+  // sized. With only a max-height, Firefox counted this column as zero-wide
+  // when sizing the card, then laid the 570px image out anyway: it spilled out
+  // of the card and squeezed the text column down to its longest word.
+  [theme.breakpoints.up("lg")]: {
+    height: 760,
+  },
+
   [theme.breakpoints.down("lg")]: {
     aspectRatio: "unset",
     borderRadius: 0,
