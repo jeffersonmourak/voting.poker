@@ -472,6 +472,55 @@ describe("lifecycle", () => {
     expect(manager.isOpen("bbb")).toBe(false);
   });
 
+  test("a torn-down peer's late channel close leaves its replacement alone", () => {
+    // Real channels fire `close` asynchronously, so after a leave + rejoin (or
+    // StrictMode's destroy + reconnect) it lands once the replacement exists.
+    const { manager, relays } = makeManager("aaa", { openTimeoutMs: 60_000 });
+    manager.connect("bbb");
+    const oldChannel = lastConnection().channels[0];
+    manager.send("bbb", MSG);
+    const lateClose = oldChannel.onclose;
+
+    manager.disconnect("bbb");
+    manager.connect("bbb");
+    lateClose?.({});
+
+    expect(relays).toHaveLength(0);
+    expect(manager.snapshot()[0].transport).toBe("connecting");
+  });
+
+  test("a superseded channel closing does not push the peer to relay", () => {
+    const { manager, relays } = makeManager("bbb", { openTimeoutMs: 60_000 });
+    manager.connect("aaa");
+    const connection = lastConnection();
+    const first = connection.simulateRemoteChannel();
+    const second = connection.simulateRemoteChannel();
+    second.simulateOpen();
+
+    first.close();
+
+    expect(relays).toHaveLength(0);
+    expect(manager.snapshot()[0].transport).toBe("p2p");
+  });
+
+  test("a superseded channel opening is ignored", () => {
+    const { manager } = makeManager("bbb", { openTimeoutMs: 60_000 });
+    manager.connect("aaa");
+    const connection = lastConnection();
+    const first = connection.simulateRemoteChannel();
+    connection.simulateRemoteChannel();
+    manager.send("aaa", MSG);
+
+    first.simulateOpen();
+
+    // The queued message waits for the channel the peer actually uses.
+    expect(first.sent).toHaveLength(0);
+    expect(manager.snapshot()[0]).toMatchObject({
+      transport: "connecting",
+      queuedMessages: 1,
+    });
+  });
+
   test("destroy is re-entrant: connecting works again afterwards", () => {
     // Regression: React StrictMode runs the owning effect's cleanup once on
     // mount in dev; a terminal destroy() silently disabled all P2P.
