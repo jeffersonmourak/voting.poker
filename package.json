@@ -32,7 +32,7 @@
     "emoji-picker-react": "^4.22.3",
     "lodash": "^4.18.1",
     "luxon": "^2.5.2",
-    "posthog-js": "^1.467.3",
+    "posthog-js": "^1.467.13",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-drag-drop-files": "^2.4.0",
@@ -50,7 +50,7 @@
     "@types/luxon": "^3.7.6",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "oxlint": "^1.98.0"
+    "oxlint": "^1.100.0"
   },
   "packageManager": "yarn@1.22.22+sha1.ac34549e6aa8e7ead463a7407e1c7390f61a6610"
 }
